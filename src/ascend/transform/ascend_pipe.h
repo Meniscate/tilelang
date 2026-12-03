@@ -145,6 +145,10 @@ inline uint16_t GetAscendCopyPipeMask(const Buffer &src, const Buffer &dst) {
   if (IsL0CBuffer(src) && (IsSharedBuffer(dst) || IsGlobalBuffer(dst))) {
     return PipeMask(ResourcePipe::kFixpipe);
   }
+  // Outside a VF, a UB-to-UB copy lowers to scalar loads and stores.
+  if (IsSharedBuffer(src) && IsSharedBuffer(dst)) {
+    return PipeMask(ResourcePipe::kScalar);
+  }
   // All remaining Ascend copies lower to element-wise work on the Vector
   // core rather than an MTE instruction.
   return PipeMask(ResourcePipe::kVector);

@@ -7,6 +7,26 @@ import tilelang.testing
 from tilelang.ascend import language as T
 
 
+@tilelang.testing.requires_ascend
+def test_ub_copy_between_dma_transfers():
+    @T.prim_func
+    def copy(A: T.Tensor((64,), T.float32), C: T.Tensor((64,), T.float32)):
+        with T.Kernel(1):
+            src = T.alloc_shared((64,), T.float32)
+            dst = T.alloc_shared((64,), T.float32)
+            T.annotate_buffer_versions({src: 1, dst: 1})
+            T.annotate_buffer_addresses({src: 0, dst: 256})
+            T.copy(A, src)
+            T.copy(src, dst)
+            T.copy(dst, C)
+
+    kernel = tilelang.compile(copy, target="ascend")
+    values = torch.arange(64, dtype=torch.float32, device="npu")
+    out = torch.full_like(values, -1)
+    kernel(values, out)
+    torch.testing.assert_close(out.cpu(), values.cpu(), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("src_width,ub_width,cols", [(4, 64, 4), (8, 16, 4), (64, 1, 1)])
 def test_strided_dma_roundtrip(src_width, ub_width, cols):
     @T.prim_func
