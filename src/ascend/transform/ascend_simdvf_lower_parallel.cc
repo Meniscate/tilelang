@@ -14,12 +14,17 @@
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/topi/detail/ravel_unravel.h>
 
 #include "ascend/op/builtin.h"
 #include "ascend/op/copy.h"
+#include "ascend/transform/attr.h"
+#include "ascend/transform/vf_regions.h"
 #include "op/utils.h"
 
 #include <functional>
+#include <limits>
+#include <unordered_set>
 #include <vector>
 
 namespace tvm {
@@ -27,6 +32,10 @@ namespace tl {
 
 using namespace tirx;
 using ffi::Array;
+
+static int64_t ComputeVRegSize(DataType dtype) {
+  return 256 / (dtype.bits() / 8);
+}
 
 class AscendSimdVFLowerParallel : public StmtExprMutator {
 public:
@@ -53,10 +62,6 @@ private:
   int frag_counter_{0};
   int64_t elem_bits_{0};
   std::vector<Stmt> scalar_loads_;
-
-  static int64_t ComputeVRegSize(DataType dtype) {
-    return 8 * 32 / (dtype.bits() / 8);
-  }
 
   static PrimExpr MatchIndexDType(const PrimExpr &value, DataType dtype) {
     return value.dtype() == dtype ? value : Cast(dtype, value);
@@ -980,6 +985,72 @@ private:
   }
 };
 
+class VectorizeUBCopies : public StmtMutator {
+  Stmt VisitStmt_(const SBlockNode *op) final {
+    if (ascend::IsVFRegion(op->name_hint) || op->name_hint == "CUBE" ||
+        op->name_hint == "VECTOR")
+      return ffi::GetRef<Stmt>(op);
+    if (auto layouts = op->annotations.Get(attr::kLayoutMap)) {
+      for (auto [buf, layout] : layouts.value().cast<LayoutMap>())
+        mapped_.insert(buf->data.get());
+    }
+    for (const Buffer &buf : op->alloc_buffers) {
+      if (buf.scope() == "shared.dyn" && buf->strides.empty() &&
+          buf->axis_separators.empty() && is_zero(buf->elem_offset))
+        allocations_.insert(buf.get());
+    }
+    return StmtMutator::VisitStmt_(op);
+  }
+
+  Stmt VisitStmt_(const AttrStmtNode *op) final {
+    // Explicit task groups may deliberately combine scalar operations.
+    if (op->attr_key == attr::kAscendTask ||
+        op->attr_key == attr::kAscendPerCoreTask)
+      return ffi::GetRef<Stmt>(op);
+    return StmtMutator::VisitStmt_(op);
+  }
+
+  Stmt VisitStmt_(const EvaluateNode *op) final {
+    const auto *call = op->value.as<CallNode>();
+    if (!call || !IsAscendCopyCall(call) || !call->annotations.empty())
+      return ffi::GetRef<Stmt>(op);
+    Copy copy(call->args, call->annotations);
+    const Buffer &src = copy->src, &dst = copy->dst;
+    DataType dtype = src->dtype;
+    if (!allocations_.count(src.get()) || !allocations_.count(dst.get()) ||
+        src->data.same_as(dst->data) || mapped_.count(src->data.get()) ||
+        mapped_.count(dst->data.get()) || dtype != dst->dtype ||
+        !(dtype == DataType::Float(16) || dtype == DataType::Float(32)) ||
+        copy->src_range.size() != src->shape.size() ||
+        copy->dst_range.size() != dst->shape.size() ||
+        !ffi::StructuralEqual()(src->shape, dst->shape))
+      return ffi::GetRef<Stmt>(op);
+    // Only whole, dense tiles can be flattened into full vector-register loads.
+    int64_t elements = 1;
+    for (size_t i = 0; i < src->shape.size(); ++i) {
+      const auto *n = as_const_int(src->shape[i]);
+      const Range &from = copy->src_range[i], &to = copy->dst_range[i];
+      if (!n || *n <= 0 ||
+          elements > std::numeric_limits<int32_t>::max() / *n ||
+          !is_zero(from->min) || !is_zero(to->min) ||
+          !is_const_int(from->extent, *n) || !is_const_int(to->extent, *n))
+        return ffi::GetRef<Stmt>(op);
+      elements *= *n;
+    }
+    if (elements % ComputeVRegSize(dtype) != 0)
+      return ffi::GetRef<Stmt>(op);
+    Var i("i", DataType::Int(32));
+    auto indices = topi::detail::UnravelIndex(i, src->shape);
+    Stmt loop = For(i, 0, static_cast<int>(elements), ForKind::kParallel,
+                    BufferStore(dst, BufferLoad(src, indices), indices));
+    Stmt body = AttrStmt(StringImm("simdvf"), "tl.simdvf_scope", 1, loop);
+    return SBlock({}, {}, {}, "SIMD_VF", body);
+  }
+
+  std::unordered_set<const BufferNode *> allocations_;
+  std::unordered_set<const VarNode *> mapped_;
+};
+
 using namespace tirx::transform;
 
 tvm::transform::Pass AscendSimdVFLowerParallel() {
@@ -991,6 +1062,15 @@ tvm::transform::Pass AscendSimdVFLowerParallel() {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
+  refl::GlobalDef().def("tl.transform.VectorizeUBCopies", []() {
+    return CreatePrimFuncPass(
+        [](PrimFunc f, IRModule, PassContext) {
+          Stmt body = VectorizeUBCopies()(f->body);
+          f.CopyOnWrite()->body = std::move(body);
+          return f;
+        },
+        0, "tl.VectorizeUBCopies", {});
+  });
   refl::GlobalDef().def("tl.transform.AscendSimdVFLowerParallel",
                         AscendSimdVFLowerParallel);
 }

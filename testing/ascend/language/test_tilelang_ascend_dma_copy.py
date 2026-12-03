@@ -5,6 +5,7 @@ import torch
 import tilelang
 import tilelang.testing
 from tilelang.ascend import language as T
+from tilelang.contrib.bisheng import get_npu_arch
 
 
 @tilelang.testing.requires_ascend
@@ -21,6 +22,9 @@ def test_ub_copy_between_dma_transfers():
             T.copy(dst, C)
 
     kernel = tilelang.compile(copy, target="ascend")
+    if get_npu_arch() == "dav-3510":
+        source = kernel.get_kernel_source()
+        assert "vlds_norm" in source and "vsts_norm" in source
     values = torch.arange(64, dtype=torch.float32, device="npu")
     out = torch.full_like(values, -1)
     kernel(values, out)
