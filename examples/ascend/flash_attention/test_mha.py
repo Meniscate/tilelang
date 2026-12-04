@@ -4,7 +4,7 @@ import pytest
 import torch
 import tilelang
 
-from example_mha import mha, ref_program
+from example_mha import compile_mha, mha, ref_program
 
 
 @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
@@ -18,6 +18,17 @@ def test_mha(dynamic):
         pass_configs={tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True},
     )
 
+    check_shapes(kernel, shapes)
+
+
+def test_mha_split_kv():
+    # Three query tiles on two cores force a split. Reuse the same launcher
+    # for one KV tile (direct), three KV tiles (split), and an even Q grid.
+    check_shapes(compile_mha(num_blocks=2), ((257, 128), (257, 384), (512, 384)))
+
+
+def check_shapes(kernel, shapes):
+    D = 128
     device = torch.device("npu")
     torch.manual_seed(42)
     for q_len, kv_len in shapes:
