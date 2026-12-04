@@ -1694,3 +1694,33 @@ def test_write_counter_nested_rmw_requires_an_explicit_owner(case):
     program = _make_write_counter_nested_update_program(case, explicit_owner=False)
     with pytest.raises(tvm.error.InternalError, match="complete loop owners.*write_counter"):
         schedule(program, through="AnnotateMultiBufferEligible", auto_schedule=False)
+
+
+@pytest.mark.parametrize("inside_vf", [False, True], ids=["scalar", "simt"])
+def test_fragment_relay_synchronizes_its_execution_pipe(inside_vf):
+    @T.prim_func
+    def relay(A: T.Tensor((64,), T.float32), C: T.Tensor((64,), T.float32)):
+        with T.Kernel(1):
+            src = T.alloc_shared((64,), T.float32)
+            dst = T.alloc_shared((64,), T.float32)
+            T.annotate_buffer_versions({src: 1, dst: 1})
+            T.annotate_buffer_addresses({src: 0, dst: 512})
+            T.copy(A, src)
+            if inside_vf:
+                with T.SimtVF(threads=32):
+                    tmp = T.alloc_fragment((64,), T.float32)
+                    T.copy(src, tmp)
+                    T.copy(tmp, dst)
+            else:
+                tmp = T.alloc_fragment((64,), T.float32)
+                T.copy(src, tmp)
+                T.copy(tmp, dst)
+            T.copy(dst, C)
+
+    target = tvm.target.Target("ascend")
+    with target:
+        source = tilelang.lower(relay, target=target).kernel_source
+    pipe = "PIPE_V" if inside_vf else "PIPE_S"
+    for event in ("notify", "wait"):
+        assert f"asc_sync_{event}(PIPE_MTE2, {pipe}," in source
+        assert f"asc_sync_{event}({pipe}, PIPE_MTE3," in source

@@ -37,6 +37,7 @@
 
 #include "ascend/op/builtin.h"
 #include "ascend/op/copy.h"
+#include "ascend/op/oob_padding.h"
 #include "ascend/op/utils.h"
 #include "op/copy.h"
 #include "op/fill.h"
@@ -132,26 +133,29 @@ inline ResourcePipe GetFlagEndpointPipe(const std::string &hard_event,
 }
 
 inline uint16_t GetAscendCopyPipeMask(const Buffer &src, const Buffer &dst) {
-  if (IsGlobalBuffer(src) && (IsSharedBuffer(dst) || IsL1Buffer(dst))) {
+  using ascend::DMAPath;
+  switch (ascend::GetDMAPath(src, dst)) {
+  case DMAPath::kGMToUB:
+  case DMAPath::kGMToL1:
     return PipeMask(ResourcePipe::kMTE2);
-  }
-  if (IsSharedBuffer(src) && (IsGlobalBuffer(dst) || IsL1Buffer(dst))) {
+  case DMAPath::kUBToGM:
+  case DMAPath::kUBToL1:
     return PipeMask(ResourcePipe::kMTE3);
-  }
-  if (IsL1Buffer(src) &&
-      (IsL0ABuffer(dst) || IsL0BBuffer(dst) || IsL0SFBuffer(dst))) {
+  case DMAPath::kL1ToL0A:
+  case DMAPath::kL1ToL0B:
+  case DMAPath::kL1ToL0ASF:
+  case DMAPath::kL1ToL0BSF:
     return PipeMask(ResourcePipe::kMTE1);
-  }
-  if (IsL0CBuffer(src) && (IsSharedBuffer(dst) || IsGlobalBuffer(dst))) {
+  case DMAPath::kL0CToUB:
+  case DMAPath::kL0CToGM:
     return PipeMask(ResourcePipe::kFixpipe);
-  }
-  // Outside a VF, a UB-to-UB copy lowers to scalar loads and stores.
-  if (IsSharedBuffer(src) && IsSharedBuffer(dst)) {
+  case DMAPath::kNone:
+    // VF tasks have their own pipe. An ordinary copy with no DMA route
+    // is lowered by LowerAscendNormalCopy to element-wise loads and stores.
     return PipeMask(ResourcePipe::kScalar);
   }
-  // All remaining Ascend copies lower to element-wise work on the Vector
-  // core rather than an MTE instruction.
-  return PipeMask(ResourcePipe::kVector);
+  LOG(FATAL) << "Unknown Ascend DMA copy route";
+  return 0;
 }
 
 // A fill on L1 lowers to ascend_fill_l1 (MTE2). Every other fill lowers to
