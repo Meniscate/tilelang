@@ -20,6 +20,7 @@
 #include "ascend/op/copy.h"
 #include "ascend/transform/attr.h"
 #include "ascend/transform/vf_regions.h"
+#include "op/builtin.h"
 #include "op/utils.h"
 
 #include <functional>
@@ -1022,8 +1023,11 @@ class VectorizeUBCopies : public StmtMutator {
         mapped_.count(dst->data.get()) || dtype != dst->dtype ||
         !(dtype == DataType::Float(16) || dtype == DataType::Float(32)) ||
         copy->src_range.size() != src->shape.size() ||
-        copy->dst_range.size() != dst->shape.size() ||
-        !ffi::StructuralEqual()(src->shape, dst->shape))
+        copy->dst_range.size() != dst->shape.size())
+      return ffi::GetRef<Stmt>(op);
+    if (src->shape.size() == 1 && dst->shape.size() == 1)
+      return VectorizeLinearCopy(op, call, copy);
+    if (!ffi::StructuralEqual()(src->shape, dst->shape))
       return ffi::GetRef<Stmt>(op);
     // Only whole, dense tiles can be flattened into full vector-register loads.
     int64_t elements = 1;
@@ -1041,10 +1045,67 @@ class VectorizeUBCopies : public StmtMutator {
       return ffi::GetRef<Stmt>(op);
     Var i("i", DataType::Int(32));
     auto indices = topi::detail::UnravelIndex(i, src->shape);
-    Stmt loop = For(i, 0, static_cast<int>(elements), ForKind::kParallel,
-                    BufferStore(dst, BufferLoad(src, indices), indices));
+    return VectorLoop(i, elements, src, indices, dst, indices);
+  }
+
+  static Stmt VectorLoop(const Var &i, int64_t count, const Buffer &src,
+                         Array<PrimExpr> from, const Buffer &dst,
+                         Array<PrimExpr> to) {
+    Stmt loop = For(i, 0, static_cast<int>(count), ForKind::kParallel,
+                    BufferStore(dst, BufferLoad(src, from), to));
     Stmt body = AttrStmt(StringImm("simdvf"), "tl.simdvf_scope", 1, loop);
     return SBlock({}, {}, {}, "SIMD_VF", body);
+  }
+
+  static Stmt VectorizeLinearCopy(const EvaluateNode *op, const CallNode *call,
+                                  const Copy &copy) {
+    const Range &from = copy->src_range[0], &to = copy->dst_range[0];
+    const int64_t *count = as_const_int(from->extent);
+    if (!count || *count <= 0 || !is_const_int(to->extent, *count) ||
+        *count > std::numeric_limits<int32_t>::max() || call->args.size() != 2)
+      return ffi::GetRef<Stmt>(op);
+    const int64_t lanes = ComputeVRegSize(copy->src->dtype);
+    const int64_t prefix = *count - *count % lanes;
+    const int64_t alignment = 32 / copy->src->dtype.bytes();
+    auto fits = [&](const Buffer &buffer, const Range &range) {
+      const auto *size = as_const_int(buffer->shape[0]);
+      const auto *offset = as_const_int(range->min);
+      return size && *size >= *count &&
+             *size <= std::numeric_limits<int32_t>::max() && offset &&
+             *offset >= 0 && *offset <= *size - *count &&
+             *offset % alignment == 0;
+    };
+    // Only a plain read followed by a plain write can become a vector copy.
+    auto plain_region = [](const PrimExpr &arg, int mask) {
+      const auto *r = arg.as<CallNode>();
+      return r && r->op.same_as(region()) && r->annotations.empty() &&
+             is_const_int(r->args[1], mask);
+    };
+    if (!prefix || !fits(copy->src, from) || !fits(copy->dst, to) ||
+        !plain_region(call->args[0], kAccessRead) ||
+        !plain_region(call->args[1], kAccessWrite))
+      return ffi::GetRef<Stmt>(op);
+
+    Var i("i", DataType::Int(32));
+    PrimExpr src_start = cast(i.dtype(), from->min);
+    PrimExpr dst_start = cast(i.dtype(), to->min);
+    Stmt bulk = VectorLoop(i, prefix, copy->src, {src_start + i}, copy->dst,
+                           {dst_start + i});
+    if (prefix == *count)
+      return bulk;
+    // Keep the remainder as an ordinary copy with its own precise access
+    // regions. In particular the final vector load must not read past src.
+    auto tail = [&](const PrimExpr &arg, const Buffer &buf, PrimExpr start) {
+      Call r = Downcast<Call>(arg);
+      auto *node = r.CopyOnWrite();
+      node->args.Set(0, BufferLoad(buf, {start + Integer(prefix)}));
+      node->args.Set(2, Integer(*count - prefix));
+      return r;
+    };
+    Call rest = ffi::GetRef<Call>(call);
+    rest.CopyOnWrite()->args = {tail(call->args[0], copy->src, src_start),
+                                tail(call->args[1], copy->dst, dst_start)};
+    return SeqStmt({bulk, Evaluate(rest)});
   }
 
   std::unordered_set<const BufferNode *> allocations_;

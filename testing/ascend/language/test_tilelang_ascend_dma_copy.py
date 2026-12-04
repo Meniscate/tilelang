@@ -31,6 +31,50 @@ def test_ub_copy_between_dma_transfers():
     torch.testing.assert_close(out.cpu(), values.cpu(), rtol=0, atol=0)
 
 
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.parametrize("version_mode", ["iteration", "write_counter"])
+def test_partial_ub_copy_preserves_neighbors(dtype, version_mode):
+    rows, capacity, count = 4, 4224, 4097
+    src_start, dst_start = 16, 32
+
+    @T.prim_func
+    def relay(A: T.Tensor((rows, capacity), dtype), C: T.Tensor((rows, capacity), dtype)):
+        with T.Kernel(1):
+            src = T.alloc_shared((capacity,), dtype)
+            dst = T.alloc_shared((capacity,), dtype)
+            T.annotate_buffer_versions({src: (2, version_mode), dst: (2, version_mode)})
+            for row in T.Pipelined(rows, num_stages=2):
+                T.copy(A[row, :], src)
+                T.copy(C[row, :], dst)
+                T.copy(src[src_start : src_start + count], dst[dst_start : dst_start + count])
+                T.copy(dst, C[row, :])
+
+    kernel = tilelang.compile(relay, target="ascend")
+    if get_npu_arch() == "dav-3510":
+        source = kernel.get_kernel_source()
+        assert "vlds_norm" in source and "vsts_norm" in source
+        for pipe in ("PIPE_V", "PIPE_S"):
+            assert f"asc_sync_wait(PIPE_MTE2, {pipe}," in source
+            assert f"asc_sync_wait({pipe}, PIPE_MTE3," in source
+    # Compare integer encodings, including NaNs and signed zeros.
+    bits = torch.int16 if dtype == "float16" else torch.int32
+    info = torch.iinfo(bits)
+    float_dtype = getattr(torch, dtype)
+    rng = torch.Generator().manual_seed(4097)
+    for _ in range(4):
+        a = torch.randint(info.min, info.max + 1, (rows, capacity), dtype=bits, generator=rng)
+        c = torch.randint(info.min, info.max + 1, (rows, capacity), dtype=bits, generator=rng)
+        a[0, src_start : src_start + 3] = torch.tensor([0, info.min, 0x7E01 if bits == torch.int16 else 0x7FC00001], dtype=bits)
+        a[:, src_start + count - 1] = info.min
+        c[:, dst_start + count - 1] = 0
+        expected = c.clone()
+        expected[:, dst_start : dst_start + count] = a[:, src_start : src_start + count]
+        actual = c.view(float_dtype).npu()
+        kernel(a.view(float_dtype).npu(), actual)
+        torch.testing.assert_close(actual.cpu().view(bits), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("src_width,ub_width,cols", [(4, 64, 4), (8, 16, 4), (64, 1, 1)])
 def test_strided_dma_roundtrip(src_width, ub_width, cols):
     @T.prim_func
